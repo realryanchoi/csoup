@@ -1,0 +1,25 @@
+# Build output
+/build/
+/build_verify/
+/cmake-build-*/
+
+# Editor / tooling caches
+/.cache/
+/.idea/
+
+# Compiled binaries & objects
+*.o
+*.obj
+*.exe
+mapedit
+engine
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# Scratch maps saved from the editor's quick-save / default paths
+/maps/edited.txt
+/maps/edited.json
