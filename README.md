@@ -3,7 +3,8 @@
 A small ASCII game engine in C, built as two cooperating terminal tools:
 
 1. **`mapedit`** — an interactive, menu-driven 2-D ASCII **map editor** with
-   procedural terrain generation, an interactive WASD cursor mode, and
+   seeded terrain generation, **BSP dungeon generation**, **pathfinding**
+   (BFS, greedy best-first, and A*), an interactive WASD cursor mode, and
    text/JSON save & load.
 2. **`engine`** — a real-time **playable engine** that loads a map file and
    lets you walk it with WASD, with **collision detection** against walls and
@@ -11,9 +12,14 @@ A small ASCII game engine in C, built as two cooperating terminal tools:
 
 The two tools are unified: edit a level in `mapedit`, save it, then walk it in
 `engine`. Both share a single tile palette and passability rule defined in
-`include/grid.h`, so a wall in the editor is a wall in the engine. The project
-is built progressively alongside an intro C course — each phase lines up with a
-new syllabus topic, so the codebase grows as the course does.
+`include/grid.h`, so a wall in the editor is a wall in the engine — and, since
+the pathfinder consults that same rule, a wall the A* search will not route
+through either.
+
+This is a self-directed C project. Its direction is set by what the engine needs
+next, not by a course schedule — features land when the design calls for them and
+are built the way the problem actually wants, rather than being held back to
+match a syllabus week or simplified to avoid an unintroduced language feature.
 
 ```
    01234567890123456789
@@ -44,15 +50,18 @@ This produces two executables in `build/`:
 ./build/mapedit                  # interactive map editor (menu loop)
 ./build/engine                   # walk maps/campus.json (POSIX; ESC/q to quit)
 ./build/engine maps/my_map.json  # walk any .txt or .json map you saved
+./build/engine maps/bsp_demo.json  # walk a 30x70 generated dungeon
 ```
 
 > **Quick builds** (no CMake) also work — both tools share the grid, level-I/O,
 > and terminal modules, and link the bundled JSON parser:
 > ```bash
 > gcc -Wall -Wextra -Iinclude -Ivendor/cJSON \
->     src/main.c src/grid.c src/level.c src/term.c vendor/cJSON/cJSON.c -o mapedit
+>     src/main.c src/grid.c src/level.c src/term.c src/bsp_grid.c src/pathfind.c \
+>     vendor/cJSON/cJSON.c -o mapedit
 > gcc -Wall -Wextra -Iinclude -Ivendor/cJSON \
->     src/engine.c src/grid.c src/level.c src/term.c vendor/cJSON/cJSON.c -o engine
+>     src/engine.c src/grid.c src/level.c src/term.c src/bsp_grid.c src/pathfind.c \
+>     vendor/cJSON/cJSON.c -o engine
 > ```
 
 The only third-party code is the bundled **`vendor/cJSON`**, used by the level
@@ -75,12 +84,14 @@ library.
 | `E`       | `TILE_ELEVATOR`    | Elevator             | yes |
 | `@`       | `TILE_MARKER`      | Player / marker      | yes |
 
-The palette, the grid dimensions (`ROWS`, `COLS`), and the passability rule live
-in one place — `include/grid.h` (with the table itself in `grid.c`) — and both
-tools include it. "Walkable?" is exactly what `isPassable()` returns, and it is
+The palette, the default dimensions (`DEFAULT_ROWS`, `DEFAULT_COLS`), and the
+passability rule live in one place — `include/grid.h` (with the table itself in
+`grid.c`) — and both tools include it. "Walkable?" is exactly what `isPassable()` returns, and it is
 what the engine's collision detection consults. The floor, door, stairs, and
 elevator tiles make the maps expressive enough to sketch an **indoor floor plan**
-such as a campus building; `maps/campus.json` is a worked example.
+such as a campus building; `maps/campus.json` is a worked example, and
+`maps/bsp_demo.json` is a generated 30×70 dungeon. The file formats are
+documented in [`docs/map-format.md`](docs/map-format.md).
 
 ---
 
@@ -110,6 +121,8 @@ instead of wedging the loop.
 | 16 | Load map from a `.txt` file | `mapLoadText` |
 | 17 | Save map to a `.json` file | `mapSaveJson` |
 | 18 | Load map from a `.json` file | `mapLoadJson` |
+| 19 | **Generate a BSP dungeon** (rooms, corridors, doors, exit) | `bspGenerateMap` |
+| 20 | **Find a path** — runs BFS, greedy BFS and A* side by side | `findPathEx` |
 | 0 | Quit | — |
 
 Terrain generation is deliberately `stdlib`-free: each cell's tile is chosen by
@@ -131,6 +144,39 @@ engine's raw-terminal input:
 
 This is the fastest way to hand-draw a floor plan; use options 15–18 afterwards
 to save it under a chosen name, or load an existing map to keep editing it.
+
+### BSP level generation (option 19)
+
+Generates a dungeon by Binary Space Partitioning: recursively cut the level into
+sub-regions, carve a room into each leaf, then connect sibling rooms with
+L-shaped corridors on the way back up the tree. Every room is reachable —
+verified by flood fill, with an emergency corridor carved for any room that
+isn't. The exit is placed on the boundary adjacent to floor, and doorways are
+carved wherever a corridor cuts through a room's wall ring.
+
+Prompts for rows, cols, seed, and minimum room size; press Enter to take the
+default shown in brackets. **This replaces the current map**, at whatever size
+you asked for — the generated level is a new `Map`, not a stamp into the old one.
+
+```
+ 0|#######################################################>####|
+ 1|##....########....###############....###....###....##......#|
+ 2|##....########....####.......####....###....###....##......#|
+ 3|##..@.+......+....+.............+....+.+....+.+....+.......#|
+ 4|##....########....####.#####.####....###....###....##......#|
+ 5|####++########+#######+#####+######+############+######+####|
+```
+
+The same seed always produces the same level, so a level you like is a number
+you can write down.
+
+### Pathfinding (option 20)
+
+Prompts for a start and a goal, then runs all three searches and prints each
+route over the map — `S` at the start, `G` at the goal, `*` between — along with
+its step count and how many cells it had to explore. Seeing the three together
+is the point: it makes the heuristic's cost and benefit concrete rather than
+theoretical.
 
 ---
 
@@ -160,103 +206,123 @@ primarily tested on Linux/macOS.)
 
 ---
 
-## Concepts Covered (Weeks 1–5)
+## Documentation
 
-The editor is engineered so that every function maps to an early-course concept —
-it doubles as a study reference.
+| Document | What's in it |
+|----------|--------------|
+| [`BUILD.md`](BUILD.md) | Full build instructions, the sanitizer build, troubleshooting. |
+| [`docs/architecture.md`](docs/architecture.md) | Module layout, dependency graph, coordinate conventions, and the load-bearing invariants. |
+| [`docs/api.md`](docs/api.md) | The public API of every module, for calling csoup from code. |
+| [`docs/map-format.md`](docs/map-format.md) | The text and JSON map formats and the tile palette. |
+| [`TODO.md`](TODO.md) | The roadmap, plus what was considered and **rejected**, with reasoning. |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed and why. |
 
-| Week | Concept | Where it lives |
-|------|---------|----------------|
-| 1 | `printf`, format specifiers, escape sequences | `renderMap` (`%2d`, `%c`, `\n`) |
-| 1 | `scanf` and the `&` operator | `readInt`/`readTile` in `main.c` |
-| 1 | `int`, `char` data types | All declarations |
-| 1 | Arithmetic, integer division, modulo | `generateTerrain` (`% 100`), `renderMap` (`c % 10`), find-tile decode (`/ COLS`, `% COLS`) |
-| 2 | Prototypes vs. definitions; header files | `grid.h` prototypes, `grid.c` definitions |
-| 2 | `void` parameter / `void` return | `printMenu`, `printLegend`, `clearMap` |
-| 2 | Functions returning a value | `isInBounds`, `countTile`, `findFirstTile` |
-| 2 | Scope — locals don't escape their function | `walls` in `smoothMap`, `n` in `countTile` |
-| 3 | `if / else if / else` | `generateTerrain`, `main`'s menu dispatch |
-| 3 | Boolean expressions, compound conditions | `isInBounds` (`&&` across four comparisons) |
-| 4 | `for` loop | `clearMap`, `renderMap`, `fillRect`, `drawBorder` |
-| 4 | `while` loop | line-flush loops in `readInt`, neighbour scan in `smoothMap` |
-| 4 | `do-while` loop | `main`'s menu loop (runs at least once) |
-| 4 | Nested loops | `clearMap`, `fillRect`, `smoothMap` (4× nested) |
-| 5 | 1-D array | `tiles[5]` in `printLegend` |
-| 5 | 2-D array | `char map[ROWS][COLS]` — the whole map |
-| 5 | 2-D array parameter syntax | `char map[][COLS]` — must specify the column size |
-| 5 | C string + `'\0'` terminator | `char names[5][20]` in `printLegend` |
-
-### Beyond Weeks 1–5
-
-The editor core stays within the early syllabus, but the newer modules
-deliberately reach ahead — they're where the later topics show up in practice:
-
-- **File I/O** (`fopen`/`fgets`/`fread`/`fclose`) — `src/level.c`
-- **`string.h`** (`strlen`, `strcmp`, `sscanf`) — `src/level.c`, `src/main.c`
-- **`stdlib.h`** (`malloc`/`free`) — reading whole JSON files in `src/level.c`
-- **Third-party APIs** — the bundled `cJSON` parser for JSON maps
-
-Still intentionally deferred: `struct`-based tiles (Week 7) and heap-allocated,
-runtime-sized `Tile **` grids (Weeks 8–9). The passability data currently lives
-in a `static` table in `grid.c` rather than a `struct Tile` field on every cell.
+The **Design Notes** below are the short version of the reasoning;
+`docs/architecture.md` is the structural detail.
 
 ---
 
-## Roadmap
+## Design Notes
 
-See [`TODO.md`](TODO.md) for the full, itemized plan. In brief:
+The decisions worth knowing before changing anything, and the reasoning behind
+them. Where a choice is a known limitation rather than a preference, it says so.
 
-- **Phase 1 — Core editor** `[DONE]` — 2-D `char` grid, menu loop, no structs/
-  pointers/file I/O.
-- **Phase 2 — Structs** `[NEXT]` — a `Tile { char symbol; int passable; }` and a
-  `Player { int row; int col; }`, moving the grid from `char[][]` to `Tile[][]`.
-- **Phase 3 — Pointers & dynamic memory** — heap-allocated `Tile **map` with
-  `map_create` / `map_destroy` for runtime-sized maps.
-- **Phase 4 — File I/O** `[DONE]` — text and JSON save/load in `src/level.c`,
-  the JSON side built on the bundled `vendor/cJSON` (`maps/level_test.json` and
-  `maps/campus.json` are samples).
-- **Phase 5 — Standard library** — a named tile palette table is in place;
-  still to do: swap the hand-rolled hash for `rand()`/`srand()` and add
-  `strcmp`-based tile lookup *by name*.
-- **Stretch** — editor and engine are now wired together (load an edited map
-  into the engine) with **collision detection** and an **interactive cursor
-  editor** done; A* pathfinding is the next stretch item.
+### One definition of a tile
 
----
+The palette, the passability rule, and the human-readable tile names all come
+from a single `TILE_TABLE` in `grid.c`, exposed through `isPassable()` and
+`tileName()`. Adding a tile type means touching one table, not three switch
+statements. This is what keeps "a wall in the editor is a wall in the engine"
+true by construction rather than by discipline.
 
-## Project Structure
+### Runtime-sized maps
 
-```
-csoup/
-├── CMakeLists.txt         # builds two targets: mapedit + engine
-├── README.md
-├── CHANGELOG.md
-├── TODO.md
-├── include/
-│   ├── grid.h             # shared: dimensions, tile palette, passability
-│   ├── level.h            # map save/load (text + JSON)
-│   └── term.h             # shared raw-terminal input
-├── src/
-│   ├── main.c             # mapedit — interactive menu + cursor editor
-│   ├── grid.c             # grid operations + tile table (passability/names)
-│   ├── level.c            # file I/O: text & JSON map save/load
-│   ├── term.c             # raw-terminal input (POSIX + Windows)
-│   └── engine.c           # engine — real-time map walker with collision
-├── maps/
-│   ├── data.txt           # sample text (file-reading practice)
-│   ├── level_test.json    # small (6×20) sample level
-│   └── campus.json        # 16×40 campus building: rooms, stairs, elevator
-├── lib/                   # (reserved for future static libs)
-└── vendor/
-    └── cJSON/             # bundled JSON parser used by src/level.c
-```
+The map is a heap-allocated `Map` carrying its own `rows`/`cols` and one
+row-major allocation of `Tile`, indexed `cells[row * cols + col]`. `ROWS`/`COLS`
+survive only as `DEFAULT_ROWS`/`DEFAULT_COLS` — the size of a *new* map, not the
+shape of every map.
 
----
+This was the project's main structural limitation and the gate on everything
+after it. A BSP generator that wants an 80×50 grid cannot express one against a
+compile-time 16×40 array, so procedural generation and pathfinding were both
+genuinely blocked until it was lifted.
 
-## Why This Project
+**Why one row-major allocation rather than `Tile **`:** one `malloc`/`free` pair
+instead of `rows + 1`, contiguous memory so a whole map is one `fwrite` and one
+cache-friendly scan, and no partial-failure cleanup path where some rows are
+allocated and others aren't. `Tile **` would have bought nothing here except
+`m[y][x]` syntax.
 
-Most intro-C projects are abstract: grade managers, calculators, sorters. This
-one is concrete — the output changes with every function you write, and each new
-course topic immediately makes the tools more capable. The progression from
-"2-D char array" toward "heap-allocated struct grid with file I/O" mirrors the
-syllabus, and the end result reads like a tool rather than a homework file.
+`Tile` is one byte — just a symbol. It stays that way until a milestone proves a
+second field earns its place (per-cell occupancy, visited flags, lighting are all
+candidates when entities land), because while it holds only a symbol the
+in-memory layout still matches the on-disk format.
+
+`mapGet()` returns `TILE_WALL` for out-of-bounds coordinates. Every
+neighbourhood scan in the codebase — the smoothing pass, all three pathfinding
+searches, the door carver — reads a world that is closed at its edges without
+bounds-checking each individual read.
+
+### One passability rule, shared by everything
+
+`isPassable()` is consulted by the engine's collision detection, the editor's
+feedback, **and** all three pathfinding searches. This matters more than it
+looks. The pathfinder was ported from a standalone program whose passability
+test was a local `grid[r][c] != '#'` — which would have routed cheerfully through
+water and trees, producing paths the player cannot walk. A monster would have
+appeared to swim. Sharing the one rule makes that class of bug unrepresentable
+rather than merely fixed.
+
+### Three pathfinding algorithms, one function
+
+BFS, greedy best-first, and A* are kept side by side, and they are implemented as
+a single function rather than three. They genuinely are one algorithm differing
+only in which frontier cell they expand next:
+
+| Algorithm | Expands next | Optimal? |
+|-----------|--------------|----------|
+| BFS | the oldest frontier cell (FIFO) | yes |
+| Greedy BFS | the lowest `h` | no |
+| A* | the lowest `g + h` | yes |
+
+Written separately they would have triplicated the neighbour scan and the path
+reconstruction and been free to drift apart — and the comparison is only
+meaningful if everything except the ordering policy is provably identical.
+
+Keeping all three earns its place twice over: it makes the cost of the heuristic
+visible, and **BFS is the correctness oracle for A***. On an unweighted grid the
+two must return the same path length, because Manhattan distance never
+over-estimates when movement is 4-directional. On a generated 24×60 level:
+
+| Algorithm | Steps | Cells explored |
+|-----------|-------|----------------|
+| BFS | 72 | 585 |
+| Greedy BFS | 78 | 439 |
+| A* | 72 | 447 |
+
+Greedy BFS explores least and pays with a 6-step detour; A* matches BFS's optimal
+72 while examining roughly a quarter fewer cells.
+
+### Deterministic generation, deliberately
+
+Both generators are reproducible from their seed, by different means and for the
+same reason: neither touches `rand()`.
+
+`generateTerrain()` chooses each cell by an integer hash of `(row, col, seed)`.
+This is not a workaround — it is the better choice for a level generator, and it
+stays:
+
+- the same seed yields the same map on **any** platform and libc, whereas
+  `rand()` is implementation-defined and reproduces nothing across machines;
+- cells are independent, so terrain can be sampled at any coordinate without
+  generating the map in order;
+- no global RNG state, so it can't be perturbed by an unrelated `rand()` call
+  elsewhere in the program.
+
+The BSP generator needs a *sequence* rather than a positional hash — each split
+consumes randomness and depends on the last — so it uses a self-contained
+xoshiro256** seeded by splitmix64, carrying its state in a local rather than in
+libc globals. Its upstream fell back to `time(NULL)` when the seed was 0; that is
+gone, because a level generator that can't reproduce its own output is a level
+generator you can't debug. Seed 0 is now just a seed, and re-running one
+reproduces the level byte for byte.

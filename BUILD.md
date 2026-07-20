@@ -1,9 +1,14 @@
 # Building csoup
 
 This project builds two terminal executables — **`mapedit`** (the map editor)
-and **`engine`** (the real-time walker) — from the shared engine sources plus
-the bundled `vendor/cJSON` parser. This document covers the full build,
+and **`engine`** (the real-time walker) — from the shared engine sources
+(`grid.c`, `level.c`, `term.c`, `bsp_grid.c`, `pathfind.c`) plus the bundled
+`vendor/cJSON` parser. This document covers the full build,
 including prerequisites, alternatives, and troubleshooting.
+
+For what those modules *do* and how they fit together, see
+[`docs/architecture.md`](docs/architecture.md); for their APIs, see
+[`docs/api.md`](docs/api.md).
 
 ## Prerequisites
 
@@ -48,15 +53,36 @@ warnings.
 
 ## Quick build (no CMake)
 
-Both tools share the grid, level-I/O, and terminal modules and link the bundled
-JSON parser, so a direct `gcc`/`clang` invocation works too:
+Both tools share the grid, level-I/O, terminal, generation and pathfinding
+modules and link the bundled JSON parser, so a direct `gcc`/`clang` invocation
+works too:
 
 ```bash
 gcc -Wall -Wextra -Iinclude -Ivendor/cJSON \
-    src/main.c src/grid.c src/level.c src/term.c vendor/cJSON/cJSON.c -o mapedit
+    src/main.c src/grid.c src/level.c src/term.c src/bsp_grid.c src/pathfind.c \
+    vendor/cJSON/cJSON.c -o mapedit
 
 gcc -Wall -Wextra -Iinclude -Ivendor/cJSON \
-    src/engine.c src/grid.c src/level.c src/term.c vendor/cJSON/cJSON.c -o engine
+    src/engine.c src/grid.c src/level.c src/term.c src/bsp_grid.c src/pathfind.c \
+    vendor/cJSON/cJSON.c -o engine
+```
+
+## Sanitizer build
+
+The map is heap-allocated, so allocation bugs are worth checking for. Both tools
+run clean under AddressSanitizer, UndefinedBehaviorSanitizer and LeakSanitizer:
+
+```bash
+gcc -Wall -Wextra -g -fsanitize=address,undefined -Iinclude -Ivendor/cJSON \
+    src/main.c src/grid.c src/level.c src/term.c src/bsp_grid.c src/pathfind.c \
+    vendor/cJSON/cJSON.c -o mapedit_asan
+```
+
+Exercise it with piped input — generate a level, save, reload, path across it,
+and quit — and expect no sanitizer output at all:
+
+```bash
+printf '19\n26\n60\n5\n4\n20\n3\n4\n20\n50\n0\n' | ./mapedit_asan >/dev/null
 ```
 
 ## CLion / IDE builds
@@ -81,10 +107,12 @@ rm -rf build && cmake -S . -B build && cmake --build build
 source used to generate cache"**
 
 The `build/` directory holds a `CMakeCache.txt` that records the absolute path
-the project was configured from. If the project is moved or renamed (this project
-was previously at `.../projects/ascii_game_engine`), the cached path no longer
-matches and CMake refuses to reconfigure. The cache is disposable — delete the
-build directory and reconfigure:
+the project was configured from. If the project is moved or renamed, the cached
+path no longer matches and CMake refuses to reconfigure. This project has moved
+twice — from `.../projects/ascii_game_engine`, then from
+`~/idk/c/projects/csoup` to its current home — so the error is expected after a
+relocation and does not indicate anything wrong with the source. The cache is
+disposable; delete the build directory and reconfigure:
 
 ```bash
 rm -rf build cmake-build-debug && cmake -S . -B build

@@ -3,9 +3,16 @@
 /build_verify/
 /cmake-build-*/
 
-# Editor / tooling caches
-/.cache/
-/.idea/
+# Unanchored so they match at any depth. The imported subprojects that
+# originally motivated these are gone (folded into src/ + include/), but CLion
+# and clangd still generate them at the root.
+cmake-build-*/
+.ninja_deps
+.ninja_log
+
+# Editor / tooling caches — unanchored for the same reason
+.cache/
+.idea/
 
 # Compiled binaries & objects
 *.o
@@ -13,6 +20,7 @@
 *.exe
 mapedit
 engine
+*_asan
 
 # CMake generated files
 CMakeCache.txt

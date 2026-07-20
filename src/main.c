@@ -6,15 +6,19 @@
 // "editor" half of the project; engine.c is the real-time "player" half.
 //
 // Created by cypheraxis on 2026-06-08. Rewritten into a working,
-// compiling editor on 2026-07-14.
+// compiling editor on 2026-07-14. Retargeted at the runtime-sized Map,
+// and given BSP generation and pathfinding entries, on 2026-07-19.
 //
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "grid.h"
-#include "level.h"   /* save/load maps to text + JSON */
-#include "term.h"    /* raw-mode input for the cursor editor */
+#include "level.h"     /* save/load maps to text + JSON      */
+#include "term.h"      /* raw-mode input for the cursor editor */
+#include "bsp_grid.h"  /* procedural level generation (M3)   */
+#include "pathfind.h"  /* BFS / greedy BFS / A* (M4)         */
 
 /* Default file names offered when the user just presses Enter at a
  * save/load prompt. */
@@ -29,20 +33,27 @@ static int  readInt(const char *prompt);
 static char readTile(const char *prompt);
 static void readLine(const char *prompt, const char *fallback,
                      char *out, int size);
-static void cursorEdit(char map[][COLS]);
+static void cursorEdit(Map *m);
+static void generateBspLevel(Map **mp);
+static void runPathfinder(const Map *m);
 
 /* ============================================================
  * main() — the editor loop
  * ============================================================ */
 int main(void) {
-    char map[ROWS][COLS];
+    Map *map = map_create(DEFAULT_ROWS, DEFAULT_COLS);
+    if (!map) {
+        fprintf(stderr, "mapedit: out of memory allocating the grid.\n");
+        return 1;
+    }
 
     /* Start from a clean field ringed by a wall border. */
     clearMap(map, TILE_GRASS);
     drawBorder(map, TILE_WALL);
 
     printf("=== 2-D ASCII Map Editor ===\n");
-    printf("A %dx%d grid. Pick an action from the menu.\n", ROWS, COLS);
+    printf("A %dx%d grid. Pick an action from the menu.\n",
+           map->rows, map->cols);
     renderMap(map);
 
     int choice;
@@ -110,7 +121,7 @@ int main(void) {
                     printf("Tile '%c' not found.\n", t);
                 } else {
                     printf("First '%c' at (row %d, col %d).\n",
-                           t, idx / COLS, idx % COLS);
+                           t, idx / map->cols, idx % map->cols);
                 }
                 break;
             }
@@ -148,10 +159,12 @@ int main(void) {
             case 16: {
                 char path[256];
                 readLine("  file to load", DEFAULT_TEXT_MAP, path, sizeof(path));
-                int rr = 0, cc = 0;
-                if (mapLoadText(map, path, &rr, &cc) == 0) {
-                    printf("Loaded '%s' (%d rows x %d cols used).\n",
-                           path, rr, cc);
+                Map *loaded = mapLoadText(path);
+                if (loaded) {
+                    map_destroy(map);
+                    map = loaded;
+                    printf("Loaded '%s' (%d rows x %d cols).\n",
+                           path, map->rows, map->cols);
                     renderMap(map);
                 }
                 break;
@@ -168,14 +181,22 @@ int main(void) {
             case 18: {
                 char path[256];
                 readLine("  file to load", DEFAULT_JSON_MAP, path, sizeof(path));
-                int rr = 0, cc = 0;
-                if (mapLoadJson(map, path, &rr, &cc) == 0) {
-                    printf("Loaded '%s' (%d rows x %d cols used).\n",
-                           path, rr, cc);
+                Map *loaded = mapLoadJson(path);
+                if (loaded) {
+                    map_destroy(map);
+                    map = loaded;
+                    printf("Loaded '%s' (%d rows x %d cols).\n",
+                           path, map->rows, map->cols);
                     renderMap(map);
                 }
                 break;
             }
+            case 19:
+                generateBspLevel(&map);
+                break;
+            case 20:
+                runPathfinder(map);
+                break;
             case 0:
                 printf("Goodbye.\n");
                 break;
@@ -185,6 +206,7 @@ int main(void) {
         }
     } while (choice != 0);
 
+    map_destroy(map);
     return 0;
 }
 
@@ -212,6 +234,8 @@ static void printMenu(void) {
     printf("16. Load map from file (text)\n");
     printf("17. Save map to file (JSON)\n");
     printf("18. Load map from file (JSON)\n");
+    printf("19. Generate BSP dungeon (rooms + corridors)\n");
+    printf("20. Find a path (BFS / greedy BFS / A*)\n");
     printf(" 0. Quit\n");
 }
 
@@ -235,6 +259,21 @@ static int readInt(const char *prompt) {
         }
         printf("Please enter a whole number.\n");
     }
+}
+
+/* Like readInt, but an empty/invalid entry yields `fallback` — used by
+ * the generator prompts where "just press Enter" should mean "default". */
+static int readIntDefault(const char *prompt, int fallback) {
+    char line[64];
+    printf("%s [%d]: ", prompt, fallback);
+    if (!fgets(line, sizeof(line), stdin)) {
+        return fallback;
+    }
+    int value;
+    if (sscanf(line, "%d", &value) != 1) {
+        return fallback;
+    }
+    return value;
 }
 
 /* Prompt for a single tile character, skipping leading whitespace
@@ -273,7 +312,104 @@ static void readLine(const char *prompt, const char *fallback,
 }
 
 /* ------------------------------------------------------------------
- * Interactive cursor editor (TODO stretch goal).
+ * Menu 19 — BSP level generation.
+ *
+ * Replaces the current map with a freshly generated dungeon. Because the
+ * generated level is runtime-sized (the default is 50x80, far larger than
+ * the old fixed grid), this swaps the caller's Map* for a new one — which
+ * is exactly the capability M2 existed to unlock.
+ * ------------------------------------------------------------------ */
+static void generateBspLevel(Map **mp) {
+    int rows    = readIntDefault("  rows", 40);
+    int cols    = readIntDefault("  cols", 80);
+    int seed    = readIntDefault("  seed", 1);
+    int minRoom = readIntDefault("  minimum room size", 4);
+
+    BspConfig cfg = bspConfigDefault(rows, cols);
+    cfg.seed          = (unsigned long long)seed;
+    cfg.min_room_size = minRoom;
+
+    Map *generated = bspGenerateMap(&cfg);
+    if (!generated) {
+        printf("BSP generation failed (dimensions too small, or out of "
+               "memory). The map is unchanged.\n");
+        return;
+    }
+
+    map_destroy(*mp);
+    *mp = generated;
+
+    printf("Generated a %dx%d BSP level (seed %d, min room %d).\n",
+           generated->rows, generated->cols, seed, minRoom);
+    renderMap(generated);
+}
+
+/* ------------------------------------------------------------------
+ * Menu 20 — pathfinding.
+ *
+ * Runs all three searches between two points the user picks and prints
+ * them side by side, so the cost of the heuristic is visible: BFS and A*
+ * agree on path length (both optimal on an unweighted grid) while greedy
+ * BFS is usually faster but can return a longer path.
+ * ------------------------------------------------------------------ */
+static void runPathfinder(const Map *m) {
+    Point start, goal;
+    start.r = readInt("  start row");
+    start.c = readInt("  start col");
+    goal.r  = readInt("  goal row");
+    goal.c  = readInt("  goal col");
+
+    if (!isInBounds(m, start.r, start.c) || !isInBounds(m, goal.r, goal.c)) {
+        printf("Those coordinates are off the map (%dx%d).\n",
+               m->rows, m->cols);
+        return;
+    }
+    if (!isPassable(mapGet(m, start.r, start.c))) {
+        printf("The start tile is a %s — nothing can stand there.\n",
+               tileName(mapGet(m, start.r, start.c)));
+        return;
+    }
+    if (!isPassable(mapGet(m, goal.r, goal.c))) {
+        printf("The goal tile is a %s — nothing can stand there.\n",
+               tileName(mapGet(m, goal.r, goal.c)));
+        return;
+    }
+
+    /* A path can never be longer than the number of cells. */
+    int cap = m->rows * m->cols;
+    Point *path = malloc((size_t)cap * sizeof *path);
+    if (!path) {
+        printf("Out of memory.\n");
+        return;
+    }
+
+    static const struct {
+        PathAlgo    algo;
+        const char *label;
+    } RUNS[] = {
+        {PATH_BFS,        "BFS (optimal)"},
+        {PATH_GREEDY_BFS, "Greedy BFS (heuristic only)"},
+        {PATH_ASTAR,      "A* (cost + heuristic)"},
+    };
+
+    for (size_t i = 0; i < sizeof(RUNS) / sizeof(RUNS[0]); i++) {
+        PathStats stats;
+        int len = findPathEx(m, start, goal, path, cap, RUNS[i].algo, &stats);
+        if (len < 0) {
+            printf("\n%s: no path exists (explored %d cells).\n",
+                   RUNS[i].label, stats.explored);
+            continue;
+        }
+        printf("\n%s: %d steps, explored %d cells.\n",
+               RUNS[i].label, len, stats.explored);
+        pathPrint(m, path, len);
+    }
+
+    free(path);
+}
+
+/* ------------------------------------------------------------------
+ * Interactive cursor editor.
  *
  * Move a cursor around the map with WASD or the arrow keys and stamp a
  * tile by pressing its symbol — the same raw-terminal input the engine
@@ -285,24 +421,24 @@ static void readLine(const char *prompt, const char *fallback,
 
 /* Draw the map for the editor: same headers as renderMap, but redrawn in
  * place each keypress with the cursor cell highlighted. */
-static void drawEditor(char map[][COLS], int cr, int cc) {
+static void drawEditor(const Map *m, int cr, int cc) {
     termHome();
     printf("=== Cursor editor ===  cursor (%2d,%2d)  under: %-12s     \n",
-           cr, cc, tileName(map[cr][cc]));
+           cr, cc, tileName(mapGet(m, cr, cc)));
 
     printf("   ");
-    for (int c = 0; c < COLS; c++) {
+    for (int c = 0; c < m->cols; c++) {
         printf("%d", c % 10);
     }
     printf("\n");
-    for (int r = 0; r < ROWS; r++) {
+    for (int r = 0; r < m->rows; r++) {
         printf("%2d|", r);
-        for (int c = 0; c < COLS; c++) {
+        for (int c = 0; c < m->cols; c++) {
             if (r == cr && c == cc) {
                 /* \033[7m = reverse video, \033[0m = back to normal. */
-                printf("\033[7m%c\033[0m", map[r][c]);
+                printf("\033[7m%c\033[0m", mapGet(m, r, c));
             } else {
-                putchar(map[r][c]);
+                putchar(mapGet(m, r, c));
             }
         }
         printf("|\n");
@@ -313,14 +449,14 @@ static void drawEditor(char map[][COLS], int cr, int cc) {
     fflush(stdout);
 }
 
-static void cursorEdit(char map[][COLS]) {
+static void cursorEdit(Map *m) {
     int cr = 0, cc = 0;
     /* Start the cursor on an existing marker if there is one, so editing
      * a loaded level begins somewhere sensible. */
-    int idx = findFirstTile(map, TILE_MARKER);
+    int idx = findFirstTile(m, TILE_MARKER);
     if (idx >= 0) {
-        cr = idx / COLS;
-        cc = idx % COLS;
+        cr = idx / m->cols;
+        cc = idx % m->cols;
     }
 
     termRawOn(0);          /* blocking, one keystroke at a time */
@@ -329,13 +465,13 @@ static void cursorEdit(char map[][COLS]) {
 
     int editing = 1;
     while (editing) {
-        drawEditor(map, cr, cc);
+        drawEditor(m, cr, cc);
         int key = termGetch();
         switch (key) {
-            case 'w': case 'W': if (cr > 0)        cr--; break;
-            case 's': case 'S': if (cr < ROWS - 1) cr++; break;
-            case 'a': case 'A': if (cc > 0)        cc--; break;
-            case 'd': case 'D': if (cc < COLS - 1) cc++; break;
+            case 'w': case 'W': if (cr > 0)           cr--; break;
+            case 's': case 'S': if (cr < m->rows - 1) cr++; break;
+            case 'a': case 'A': if (cc > 0)           cc--; break;
+            case 'd': case 'D': if (cc < m->cols - 1) cc++; break;
 
             /* Stamp a tile by pressing its palette symbol. */
             case TILE_FLOOR:       /* '.' */
@@ -347,15 +483,15 @@ static void cursorEdit(char map[][COLS]) {
             case TILE_STAIRS_DOWN: /* '>' */
             case TILE_ELEVATOR:    /* 'E' */
             case TILE_MARKER:      /* '@' */
-                map[cr][cc] = (char)key;
+                mapSet(m, cr, cc, (char)key);
                 break;
 
             case 'x': case 'X':    /* erase back to floor */
-                map[cr][cc] = TILE_FLOOR;
+                mapSet(m, cr, cc, TILE_FLOOR);
                 break;
 
             case 'o': case 'O': {  /* quick-save to the default text map */
-                if (mapSaveText(map, DEFAULT_TEXT_MAP, "cursor-edit") == 0) {
+                if (mapSaveText(m, DEFAULT_TEXT_MAP, "cursor-edit") == 0) {
                     printf("\nSaved to %s. Press any key.\n", DEFAULT_TEXT_MAP);
                     fflush(stdout);
                     termGetch();
@@ -376,10 +512,10 @@ static void cursorEdit(char map[][COLS]) {
                     break;
                 }
                 switch (termGetch()) {
-                    case 'A': if (cr > 0)        cr--; break;  /* up    */
-                    case 'B': if (cr < ROWS - 1) cr++; break;  /* down  */
-                    case 'C': if (cc < COLS - 1) cc++; break;  /* right */
-                    case 'D': if (cc > 0)        cc--; break;  /* left  */
+                    case 'A': if (cr > 0)           cr--; break;  /* up    */
+                    case 'B': if (cr < m->rows - 1) cr++; break;  /* down  */
+                    case 'C': if (cc < m->cols - 1) cc++; break;  /* right */
+                    case 'D': if (cc > 0)           cc--; break;  /* left  */
                 }
                 break;
             }

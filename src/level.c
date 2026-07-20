@@ -1,7 +1,9 @@
 //
 // level.c — implementation of map save/load (see level.h).
 //
-// Created by cypheraxis on 2026-07-15.
+// Created by cypheraxis on 2026-07-15. Retargeted at the runtime-sized
+// Map on 2026-07-19: loaders now allocate to the file's own dimensions
+// rather than clamping and padding into a fixed grid.
 //
 
 #include <stdio.h>
@@ -11,29 +13,21 @@
 #include "level.h"
 #include "cJSON.h"
 
-/* Biggest single row line we will read from a text/JSON map. Real maps
- * are COLS (40) wide; this leaves generous head-room. */
-#define LINE_MAX 1024
+/* Biggest single row line we will read from a text map. A BSP level is
+ * 80 wide and the format is one character per tile, so this leaves
+ * generous head-room for hand-authored maps too. */
+#define LINE_MAX 4096
 
-/* Fill the entire fixed grid with floor so that a map smaller than
- * ROWS x COLS lands in the top-left corner over a clean background. */
-static void fillFloor(char map[][COLS]) {
-    for (int r = 0; r < ROWS; r++) {
-        for (int c = 0; c < COLS; c++) {
-            map[r][c] = TILE_FLOOR;
-        }
-    }
-}
+/* An upper bound on the dimensions we will honour from a file, so a
+ * corrupt or hostile header can't ask us to allocate absurd amounts. */
+#define MAX_DIM 4096
 
-/* Copy one row of text into grid row `r`, clamped to COLS. Characters
- * past the grid width, or a short line, are simply ignored / left as the
- * floor fill. */
-static void copyRow(char map[][COLS], int r, const char *text) {
-    if (r < 0 || r >= ROWS) {
-        return;
-    }
-    for (int c = 0; c < COLS && text[c] != '\0'; c++) {
-        map[r][c] = text[c];
+/* Copy one row of text into grid row `r`, stopping at the row's end or
+ * the string's end. Cells past a short line keep the floor fill, so a
+ * ragged hand-edited map still loads cleanly. */
+static void copyRow(Map *m, int r, const char *text) {
+    for (int c = 0; c < m->cols && text[c] != '\0'; c++) {
+        mapSet(m, r, c, text[c]);
     }
 }
 
@@ -46,21 +40,24 @@ static void stripNewline(char *s) {
     }
 }
 
-/* Report the used size through the optional out-params. */
-static void reportSize(int *outRows, int *outCols, int rows, int cols) {
-    if (outRows) {
-        *outRows = rows;
+/* Validate dimensions read from a file before we allocate against them. */
+static int dimsOk(const char *who, const char *path, int rows, int cols) {
+    if (rows <= 0 || cols <= 0 || rows > MAX_DIM || cols > MAX_DIM) {
+        fprintf(stderr, "%s: '%s' declares implausible dimensions "
+                        "%d x %d\n", who, path, rows, cols);
+        return 0;
     }
-    if (outCols) {
-        *outCols = cols;
-    }
+    return 1;
 }
 
 /* ======================================================================
  * Plain text format
  * ====================================================================== */
 
-int mapSaveText(char map[][COLS], const char *path, const char *name) {
+int mapSaveText(const Map *m, const char *path, const char *name) {
+    if (!m) {
+        return 1;
+    }
     FILE *fp = fopen(path, "w");
     if (!fp) {
         fprintf(stderr, "mapSaveText: cannot open '%s' for writing\n", path);
@@ -73,10 +70,10 @@ int mapSaveText(char map[][COLS], const char *path, const char *name) {
     if (name && name[0] != '\0') {
         fprintf(fp, "# %s\n", name);
     }
-    fprintf(fp, "%d %d\n", ROWS, COLS);
-    for (int r = 0; r < ROWS; r++) {
-        for (int c = 0; c < COLS; c++) {
-            fputc(map[r][c], fp);
+    fprintf(fp, "%d %d\n", m->rows, m->cols);
+    for (int r = 0; r < m->rows; r++) {
+        for (int c = 0; c < m->cols; c++) {
+            fputc(mapGet(m, r, c), fp);
         }
         fputc('\n', fp);
     }
@@ -85,12 +82,11 @@ int mapSaveText(char map[][COLS], const char *path, const char *name) {
     return 0;
 }
 
-int mapLoadText(char map[][COLS], const char *path,
-                int *outRows, int *outCols) {
+Map *mapLoadText(const char *path) {
     FILE *fp = fopen(path, "r");
     if (!fp) {
         fprintf(stderr, "mapLoadText: cannot open '%s' for reading\n", path);
-        return 1;
+        return NULL;
     }
 
     char line[LINE_MAX];
@@ -104,36 +100,39 @@ int mapLoadText(char map[][COLS], const char *path,
         }
         if (sscanf(line, "%d %d", &rows, &cols) == 2) {
             haveHeader = 1;
-            break;
         }
-        break;  /* first non-comment line wasn't a header -> malformed */
+        break;  /* first non-comment line is the header, or it's malformed */
     }
-    if (!haveHeader || rows <= 0 || cols <= 0) {
+    if (!haveHeader) {
         fprintf(stderr, "mapLoadText: '%s' is missing a valid "
                         "'ROWS COLS' header\n", path);
         fclose(fp);
-        return 1;
+        return NULL;
+    }
+    if (!dimsOk("mapLoadText", path, rows, cols)) {
+        fclose(fp);
+        return NULL;
     }
 
-    fillFloor(map);
+    /* Size the map to the file, not the other way round. */
+    Map *m = map_create(rows, cols);
+    if (!m) {
+        fprintf(stderr, "mapLoadText: cannot allocate a %d x %d map\n",
+                rows, cols);
+        fclose(fp);
+        return NULL;
+    }
 
-    int usedRows = 0;
     for (int r = 0; r < rows; r++) {
         if (!fgets(line, sizeof(line), fp)) {
-            break;              /* file ended early — pad with floor */
+            break;              /* file ended early — rest stays floor */
         }
         stripNewline(line);
-        copyRow(map, r, line);
-        if (r < ROWS) {
-            usedRows = r + 1;
-        }
+        copyRow(m, r, line);
     }
 
     fclose(fp);
-    reportSize(outRows, outCols,
-               usedRows,
-               cols < COLS ? cols : COLS);
-    return 0;
+    return m;
 }
 
 /* ======================================================================
@@ -186,29 +185,41 @@ static cJSON *buildLegend(void) {
     return legend;
 }
 
-int mapSaveJson(char map[][COLS], const char *path, const char *name) {
+int mapSaveJson(const Map *m, const char *path, const char *name) {
+    if (!m) {
+        return 1;
+    }
+
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         fprintf(stderr, "mapSaveJson: out of memory\n");
         return 1;
     }
 
+    /* One scratch row, sized to this map rather than a compile-time COLS. */
+    char *rowbuf = malloc((size_t)m->cols + 1);
+    if (!rowbuf) {
+        fprintf(stderr, "mapSaveJson: out of memory\n");
+        cJSON_Delete(root);
+        return 1;
+    }
+
     cJSON_AddStringToObject(root, "name",
                             (name && name[0]) ? name : "untitled");
-    cJSON_AddNumberToObject(root, "rows", ROWS);
-    cJSON_AddNumberToObject(root, "cols", COLS);
+    cJSON_AddNumberToObject(root, "rows", m->rows);
+    cJSON_AddNumberToObject(root, "cols", m->cols);
     cJSON_AddItemToObject(root, "legend", buildLegend());
 
     cJSON *rowsData = cJSON_CreateArray();
-    char rowbuf[COLS + 1];
-    for (int r = 0; r < ROWS; r++) {
-        for (int c = 0; c < COLS; c++) {
-            rowbuf[c] = map[r][c];
+    for (int r = 0; r < m->rows; r++) {
+        for (int c = 0; c < m->cols; c++) {
+            rowbuf[c] = mapGet(m, r, c);
         }
-        rowbuf[COLS] = '\0';
+        rowbuf[m->cols] = '\0';
         cJSON_AddItemToArray(rowsData, cJSON_CreateString(rowbuf));
     }
     cJSON_AddItemToObject(root, "rows_data", rowsData);
+    free(rowbuf);
 
     char *text = cJSON_Print(root);
     cJSON_Delete(root);
@@ -230,51 +241,64 @@ int mapSaveJson(char map[][COLS], const char *path, const char *name) {
     return 0;
 }
 
-int mapLoadJson(char map[][COLS], const char *path,
-                int *outRows, int *outCols) {
+Map *mapLoadJson(const char *path) {
     char *text = readWholeFile(path);
     if (!text) {
         fprintf(stderr, "mapLoadJson: cannot read '%s'\n", path);
-        return 1;
+        return NULL;
     }
 
     cJSON *root = cJSON_Parse(text);
     free(text);
     if (!root) {
         fprintf(stderr, "mapLoadJson: '%s' is not valid JSON\n", path);
-        return 1;
+        return NULL;
     }
 
     cJSON *rowsData = cJSON_GetObjectItem(root, "rows_data");
     if (!cJSON_IsArray(rowsData)) {
         fprintf(stderr, "mapLoadJson: '%s' has no 'rows_data' array\n", path);
         cJSON_Delete(root);
-        return 1;
+        return NULL;
     }
 
-    fillFloor(map);
+    /* Trust rows_data over the declared "rows"/"cols" — the array is the
+     * actual content, and the numbers are a summary that could disagree
+     * with it in a hand-edited file. Width is the longest row present. */
+    int rows = cJSON_GetArraySize(rowsData);
+    int cols = 0;
+    for (int r = 0; r < rows; r++) {
+        cJSON *rowItem = cJSON_GetArrayItem(rowsData, r);
+        if (cJSON_IsString(rowItem) && rowItem->valuestring) {
+            int len = (int)strlen(rowItem->valuestring);
+            if (len > cols) {
+                cols = len;
+            }
+        }
+    }
+    if (!dimsOk("mapLoadJson", path, rows, cols)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
 
-    int fileRows = cJSON_GetArraySize(rowsData);
-    int usedRows = 0;
-    int usedCols = 0;
-    for (int r = 0; r < fileRows && r < ROWS; r++) {
+    Map *m = map_create(rows, cols);
+    if (!m) {
+        fprintf(stderr, "mapLoadJson: cannot allocate a %d x %d map\n",
+                rows, cols);
+        cJSON_Delete(root);
+        return NULL;
+    }
+
+    for (int r = 0; r < rows; r++) {
         cJSON *rowItem = cJSON_GetArrayItem(rowsData, r);
         if (!cJSON_IsString(rowItem) || !rowItem->valuestring) {
-            continue;
+            continue;           /* leave the row as floor */
         }
-        copyRow(map, r, rowItem->valuestring);
-        usedRows = r + 1;
-        int len = (int)strlen(rowItem->valuestring);
-        if (len > usedCols) {
-            usedCols = len;
-        }
+        copyRow(m, r, rowItem->valuestring);
     }
 
     cJSON_Delete(root);
-    reportSize(outRows, outCols,
-               usedRows,
-               usedCols < COLS ? usedCols : COLS);
-    return 0;
+    return m;
 }
 
 /* ======================================================================
@@ -301,10 +325,9 @@ static int endsWith(const char *path, const char *suffix) {
     return 1;
 }
 
-int mapLoadAuto(char map[][COLS], const char *path,
-                int *outRows, int *outCols) {
+Map *mapLoadAuto(const char *path) {
     if (endsWith(path, ".json")) {
-        return mapLoadJson(map, path, outRows, outCols);
+        return mapLoadJson(path);
     }
-    return mapLoadText(map, path, outRows, outCols);
+    return mapLoadText(path);
 }

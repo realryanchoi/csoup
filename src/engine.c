@@ -15,7 +15,8 @@
 //   WASD / arrow keys to move, ESC or q to quit.
 //
 // Created by cypheraxis. Rewritten to load real maps and do collision
-// detection on 2026-07-15.
+// detection on 2026-07-15. Retargeted at the runtime-sized Map on
+// 2026-07-19, so it now walks maps of any size, not just 16x40.
 //
 
 #include <stdio.h>
@@ -31,7 +32,7 @@
 #define DEFAULT_MAP "maps/campus.json"
 
 // Global engine state
-static char world[ROWS][COLS];   // the map being walked (walls, doors, ...)
+static Map *world = NULL;        // the map being walked (walls, doors, ...)
 static int player_r = 1;         // player row / col within the world
 static int player_c = 1;
 static int is_running = 1;
@@ -39,43 +40,51 @@ static int is_running = 1;
 // Load the world map, or fall back to a simple walled arena if the file
 // is missing so the engine is always playable. Then place the player on
 // the map's '@' marker (if any), leaving floor underneath it.
-static void load_world(const char *path) {
-    if (mapLoadAuto(world, path, NULL, NULL) != 0) {
+// Returns 0 on success, non-zero if even the fallback could not be built.
+static int load_world(const char *path) {
+    world = mapLoadAuto(path);
+    if (!world) {
         fprintf(stderr, "Falling back to an empty walled arena.\n");
+        world = map_create(DEFAULT_ROWS, DEFAULT_COLS);
+        if (!world) {
+            fprintf(stderr, "engine: out of memory.\n");
+            return 1;
+        }
         clearMap(world, TILE_FLOOR);
         drawBorder(world, TILE_WALL);
     }
 
     int idx = findFirstTile(world, TILE_MARKER);
     if (idx >= 0) {
-        player_r = idx / COLS;
-        player_c = idx % COLS;
-        world[player_r][player_c] = TILE_FLOOR;  // stand on floor, not '@'
-        return;
+        player_r = idx / world->cols;
+        player_c = idx % world->cols;
+        mapSet(world, player_r, player_c, TILE_FLOOR);  // stand on floor
+        return 0;
     }
 
     // No marker in the file: drop the player on the first walkable tile.
-    for (int r = 0; r < ROWS; r++) {
-        for (int c = 0; c < COLS; c++) {
-            if (isPassable(world[r][c])) {
+    for (int r = 0; r < world->rows; r++) {
+        for (int c = 0; c < world->cols; c++) {
+            if (isPassable(mapGet(world, r, c))) {
                 player_r = r;
                 player_c = c;
-                return;
+                return 0;
             }
         }
     }
+    return 0;
 }
 
 // Draw the world plus the player, redrawing over the previous frame in
 // place (no clear-screen) so the display doesn't flicker.
 static void render_frame(void) {
     termHome();
-    for (int r = 0; r < ROWS; r++) {
-        for (int c = 0; c < COLS; c++) {
+    for (int r = 0; r < world->rows; r++) {
+        for (int c = 0; c < world->cols; c++) {
             if (r == player_r && c == player_c) {
                 putchar(TILE_MARKER);
             } else {
-                putchar(world[r][c]);
+                putchar(mapGet(world, r, c));
             }
         }
         putchar('\n');
@@ -84,7 +93,7 @@ static void render_frame(void) {
     // Heads-up display: controls, position, and — handy for stairs and
     // elevators — the name of the tile the player is standing on.
     printf("WASD/arrows move | ESC quits | pos (%2d,%2d) | on: %-12s\n",
-           player_r, player_c, tileName(world[player_r][player_c]));
+           player_r, player_c, tileName(mapGet(world, player_r, player_c)));
     fflush(stdout);
 }
 
@@ -94,7 +103,7 @@ static void render_frame(void) {
 static void try_move(int dr, int dc) {
     int nr = player_r + dr;
     int nc = player_c + dc;
-    if (isInBounds(nr, nc) && isPassable(world[nr][nc])) {
+    if (isInBounds(world, nr, nc) && isPassable(mapGet(world, nr, nc))) {
         player_r = nr;
         player_c = nc;
     }
@@ -128,7 +137,9 @@ static void process_input(int key) {
 
 int main(int argc, char **argv) {
     const char *path = (argc > 1) ? argv[1] : DEFAULT_MAP;
-    load_world(path);
+    if (load_world(path) != 0) {
+        return 1;
+    }
 
     termRawOn(1);          // non-blocking input for the game loop
     termHideCursor();
@@ -147,6 +158,7 @@ int main(int argc, char **argv) {
 
     termShowCursor();
     termRawOff();
+    map_destroy(world);
     printf("\nGame engine terminated. Thanks for walking the map!\n");
     return 0;
 }

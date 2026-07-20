@@ -20,12 +20,15 @@ endif()
 add_library(cjson STATIC vendor/cJSON/cJSON.c)
 target_include_directories(cjson PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cJSON)
 
-# Shared engine sources: the grid ops, level (file) I/O, and terminal
-# input are used by both the editor and the real-time engine.
+# Shared engine sources: the grid ops, level (file) I/O, terminal input,
+# procedural generation and pathfinding are used by both the editor and
+# the real-time engine.
 set(ENGINE_SOURCES
     src/grid.c
     src/level.c
     src/term.c
+    src/bsp_grid.c
+    src/pathfind.c
 )
 
 # --- mapedit: interactive menu-driven map editor ----------------------

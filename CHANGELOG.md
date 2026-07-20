@@ -5,7 +5,110 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Runtime-sized maps (`Map`) — roadmap M2, the milestone everything else was
+  waiting on.** `typedef struct { int rows, cols; Tile *cells; } Map` replaces
+  the compile-time `char map[ROWS][COLS]`, with `map_create()`/`map_destroy()`
+  and one row-major allocation indexed `cells[row * cols + col]`. Every grid
+  operation, the level I/O, the editor and the engine now take a `Map *`.
+  `ROWS`/`COLS` survive only as `DEFAULT_ROWS`/`DEFAULT_COLS` — the size of a new
+  map, not the shape of every map. Verified leak-free under
+  `-fsanitize=address,undefined`.
+- **BSP dungeon generation (`src/bsp_grid.c` + `include/bsp_grid.h`) — M3.**
+  Imported from the standalone `bsp_grid` project. Recursive space partitioning,
+  room carving, L-shaped corridor connection, flood-fill connectivity
+  verification, and boundary exit placement. `bspGenerateMap()` paints the result
+  onto a `Map` using the shared palette, and carves `+` doorways wherever a
+  corridor cuts through a room's wall ring. New `mapedit` option **19** prompts
+  for size, seed, and minimum room size.
+- **Pathfinding (`src/pathfind.c` + `include/pathfind.h`) — M4.** BFS, greedy
+  best-first, and A*, ported from the standalone `greedy-bfs.c` and retargeted at
+  `Map`. All three share one implementation differing only in frontier ordering,
+  so the comparison between them is exact. `findPath()` returns the A* step count
+  or `-1`; `findPathEx()` selects the algorithm and reports cells explored. New
+  `mapedit` option **20** runs all three between two points and draws each route.
+- **`docs/map-format.md`** — the text and JSON map schemas, the palette, and the
+  loaders' precedence rules, closing a long-standing housekeeping item.
+- **`docs/imported/`** — the prose kept from the two imported projects (the
+  BFS/greedy-BFS lesson, `astar.pseudo`, the a-star README). None of it was
+  carried over verbatim into code, and the code cannot reconstruct it.
+- **`maps/bsp_demo.json`** — a 30×70 generated dungeon, larger than the old fixed
+  grid could express.
+
+### Changed
+
+- **Level loaders now size the map from the file.** `mapLoadText`/`mapLoadJson`/
+  `mapLoadAuto` return a freshly allocated `Map *` (or `NULL`), replacing the old
+  signature that filled a caller-supplied fixed grid and reported the used size
+  through out-params. The pad-and-clamp behaviour is gone: a 50×80 level now
+  round-trips through disk unchanged. The JSON loader trusts `rows_data` over the
+  declared `rows`/`cols`, since the array is the actual content and the numbers
+  are a summary a hand-edited file can leave stale.
+- **`mapGet()` reads out-of-bounds coordinates as `TILE_WALL`.** Every
+  neighbourhood scan — smoothing, all three searches, the door carver — sees a
+  world closed at its edges without bounds-checking each read.
+- **The pathfinder uses the shared `isPassable()`.** Upstream tested
+  `grid[r][c] != '#'` locally, which would have routed through water and trees —
+  paths the player cannot walk. The engine's collision detection and the
+  pathfinder now cannot disagree about what blocks.
+- **The pathfinder's priority queue is a binary min-heap.** The imported
+  `pqueue_pop` scanned the whole array to find the minimum (O(n) per pop, O(n²)
+  over a search). Invisible at 16×40; not at the 4,000 cells an 80×50 level has.
+- **`include/` holds only this project's headers.** It had contained two entire
+  imported project trees complete with `.idea/`, `cmake-build-debug/`, compiled
+  binaries and their own build files; both are removed.
+- **Editor menu grew to 20 entries**, and load operations now swap the map rather
+  than overwriting it in place, since a loaded map may be a different size.
+
 ### Fixed
+
+- **`TILE_WALL` name collision between `bsp_grid.h` and `grid.h`.** The imported
+  header declared `typedef enum { TILE_WALL = 0, ... } bsp_tile_t` while `grid.h`
+  has `#define TILE_WALL '#'`, so the preprocessor rewrote the enumerator to
+  `'#' = 0` — a syntax error the moment both headers reached one translation
+  unit. Resolved by renaming to `BSP_TILE_WALL` etc., not by ordering includes.
+- **Recursive flood fill in the BSP connectivity check.** It nested one call
+  frame per open cell — roughly 4,000 deep on an 80×50 level, growing with the
+  map. Now iterative with an explicit stack. Latent upstream; it would have
+  become a real crash precisely as M2 made large maps useful.
+- **Time-based seeding in the BSP generator.** Upstream fell back to
+  `time(NULL)` when the seed was 0, making levels irreproducible. Seed 0 is now
+  just a seed; re-running one reproduces the level byte for byte, matching the
+  determinism rule `generateTerrain()` already followed.
+- **Unbounded allocation from file headers.** Now that dimensions come from the
+  file rather than a compile-time constant, a `MAX_DIM` limit rejects implausible
+  headers instead of passing them to `malloc`.
+
+## Earlier unreleased work
+
+### Changed
+- **Project direction is now self-directed.** `README.md` and `TODO.md` no longer
+  track an external course syllabus. The roadmap is reorganized from
+  topic-ordered "phases" into capability-ordered **milestones (M1–M6)** sequenced
+  by what unblocks what, and the README's week-by-week concept table is replaced
+  by a **Design Notes** section recording actual engineering decisions and their
+  tradeoffs. Two consequences of the change worth calling out:
+  - *Structs and dynamic memory are now one milestone (M2), not two.* Splitting
+    them meant converting the grid to `Tile[][]` and then immediately converting
+    it again to a heap type, throwing away the first conversion. M2 goes straight
+    to a runtime-sized row-major `Map` and is the gate on everything after it.
+  - *Swapping the terrain hash for `srand`/`rand` is now formally rejected*, with
+    reasoning recorded in a **Rejected** section. The hand-rolled hash is
+    deterministic across platforms, stateless, and position-independent; `rand()`
+    is none of those. It was on the roadmap as a topic to practice, not as an
+    improvement to the program.
+- Deferred items (ncurses, the untested `_WIN32` input path) now carry explicit
+  adoption or removal criteria instead of open-ended "later" status.
+
+### Fixed
+- **Stale CMake cache after the project moved.** `build/` had been configured at
+  `~/idk/c/projects/csoup`, so CMake refused to reconfigure from the current
+  location with *"the source ... does not match the source used to generate
+  cache."* The build directory is generated output and git-ignored; regenerating
+  it (`rm -rf build && cmake -S . -B build`) restores a clean build of both
+  targets with no warnings. `BUILD.md` troubleshooting updated to reflect the
+  move history.
 - **`src/main.c` did not compile.** The old `main()` referenced undeclared
   variables (`x`, `y`) and constants that never existed (`GRID_TILE_WALL`,
   `GRID_TILE_FLOOR`), while the function definitions below used a *different*,
@@ -78,5 +181,5 @@ All notable changes to this project are documented here. The format is based on
 
 ## [0.1.0] — 2026-06-16
 
-Initial course-project scaffolding: single-file map-editor prototype, empty
-`grid.h` stub, vendored `cJSON`, and a standalone real-time engine experiment.
+Initial scaffolding: single-file map-editor prototype, empty `grid.h` stub,
+vendored `cJSON`, and a standalone real-time engine experiment.
